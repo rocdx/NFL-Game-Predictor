@@ -18,10 +18,11 @@ def _seasons(n_seasons: int) -> list[int]:
 
 def fetch_team_stats(n_seasons: int = N_SEASONS) -> pd.DataFrame:
     """Load weekly team-level stats for the last `n_seasons` NFL seasons.
-
+    
     Loads from the local parquet cache in data/ if it exists; otherwise
     pulls the data from nflreadpy and writes the cache for next time.
     """
+
     if TEAM_STATS_CACHE_PATH.exists():
         print(f"Loading cached data from {TEAM_STATS_CACHE_PATH}")
         return pd.read_parquet(TEAM_STATS_CACHE_PATH)
