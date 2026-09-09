@@ -9,6 +9,7 @@ DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 TEAM_STATS_CACHE_PATH = DATA_DIR / "team_stats_weekly.parquet"
 SCHEDULES_CACHE_PATH = DATA_DIR / "schedules.parquet"
 FEATURES_CACHE_PATH = DATA_DIR / "features.parquet"
+MATCHUP_FEATURES_CACHE_PATH = DATA_DIR / "matchup_features.parquet"
 
 # Trailing window blends up to this many games total (current season +
 # tail of previous season).
@@ -148,15 +149,14 @@ def _weighted_trailing_features(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def build_features() -> pd.DataFrame:
-    """Build a one-row-per-team-game feature table.
+def _merge_team_stats_and_schedule(team_stats: pd.DataFrame, schedules: pd.DataFrame) -> pd.DataFrame:
+    """Join weekly team stats with game schedules into one row per team-game.
 
-    Joins weekly team stats with game schedules and computes rolling,
-    no-leakage trailing averages for offensive/defensive EPA and pace.
+    Adds team_epa, plays, and opponent_team_epa (the raw per-game values
+    that _weighted_trailing_features rolls forward), plus rest_days/
+    is_home/won from the schedule. Does not compute trailing features.
     """
-    team_stats = _load_team_stats().copy()
-    schedules = _load_schedules()
-
+    team_stats = team_stats.copy()
     team_stats["team_epa"] = team_stats["passing_epa"] + team_stats["rushing_epa"]
     team_stats["plays"] = team_stats["attempts"] + team_stats["carries"]
 
@@ -172,6 +172,19 @@ def build_features() -> pd.DataFrame:
     )
     df = df.merge(opponent_epa, on=["game_id", "opponent_team"], how="left")
 
+    return df
+
+
+def build_features() -> pd.DataFrame:
+    """Build a one-row-per-team-game feature table.
+
+    Joins weekly team stats with game schedules and computes rolling,
+    no-leakage trailing averages for offensive/defensive EPA and pace.
+    """
+    team_stats = _load_team_stats()
+    schedules = _load_schedules()
+
+    df = _merge_team_stats_and_schedule(team_stats, schedules)
     df = df.sort_values(["team", "season", "week"]).reset_index(drop=True)
     df = _weighted_trailing_features(df)
 
@@ -203,7 +216,75 @@ def build_features() -> pd.DataFrame:
     return features
 
 
+def build_matchup_features(team_features: pd.DataFrame | None = None, cache: bool = True) -> pd.DataFrame:
+    """Build a one-row-per-game matchup table from the per-team feature table.
+
+    Combines each game's two team-perspective rows (home and away) into a
+    single row of diff features, so the model directly compares the two
+    teams instead of scoring each one in isolation. `is_home` is dropped:
+    every row is now framed from the home team's perspective by
+    construction, so it would be a constant with no signal for the model
+    — home-field advantage shows up in the intercept instead.
+
+    Set cache=False to skip writing MATCHUP_FEATURES_CACHE_PATH — used by
+    predict.py, which passes in a small hypothetical-game slice and must
+    not overwrite the real training cache with it.
+    """
+    if team_features is None:
+        if not FEATURES_CACHE_PATH.exists():
+            raise FileNotFoundError(
+                f"{FEATURES_CACHE_PATH} not found — run `python src/features.py` first."
+            )
+        team_features = pd.read_parquet(FEATURES_CACHE_PATH)
+
+    home = team_features[team_features["is_home"] == 1]
+    away = team_features[team_features["is_home"] == 0]
+
+    matchup = home.merge(away, on="game_id", how="inner", suffixes=("_home", "_away"), validate="one_to_one")
+
+    # defensive_epa is "higher = worse defense" (EPA allowed), so these are
+    # sums, not differences — both terms push off_epa_diff up when home's
+    # offense should do well (strong home offense + weak away defense), and
+    # both terms push def_epa_diff up when home's defense is in trouble
+    # (weak home defense + strong away offense) — expect a negative
+    # coefficient on def_epa_diff.
+    matchup["off_epa_diff"] = matchup["offensive_epa_home"] + matchup["defensive_epa_away"]
+    matchup["def_epa_diff"] = matchup["defensive_epa_home"] + matchup["offensive_epa_away"]
+    matchup["pace_diff"] = matchup["pace_proxy_home"] - matchup["pace_proxy_away"]
+    matchup["rest_diff"] = matchup["rest_days_home"] - matchup["rest_days_away"]
+    matchup["home_team_won"] = matchup["won_home"]
+
+    matchup = matchup.rename(
+        columns={"season_home": "season", "week_home": "week", "team_home": "home_team", "team_away": "away_team"}
+    )
+
+    matchup_cols = [
+        "game_id",
+        "season",
+        "week",
+        "home_team",
+        "away_team",
+        "off_epa_diff",
+        "def_epa_diff",
+        "pace_diff",
+        "rest_diff",
+        "home_team_won",
+    ]
+    matchup_features = matchup[matchup_cols].sort_values(["season", "week", "home_team"]).reset_index(drop=True)
+
+    if cache:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        matchup_features.to_parquet(MATCHUP_FEATURES_CACHE_PATH, index=False)
+        print(f"Cached {len(matchup_features)} rows to {MATCHUP_FEATURES_CACHE_PATH}")
+
+    return matchup_features
+
+
 if __name__ == "__main__":
     features = build_features()
     print(features.shape)
     print(features.head(10))
+
+    matchup_features = build_matchup_features(features)
+    print(matchup_features.shape)
+    print(matchup_features.head(10))
