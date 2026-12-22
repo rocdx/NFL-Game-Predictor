@@ -13,6 +13,7 @@ import joblib
 import pandas as pd
 
 from features import (
+    _load_injuries,
     _load_schedules,
     _load_team_stats,
     _merge_team_stats_and_schedule,
@@ -144,6 +145,13 @@ if __name__ == "__main__":
         predictions = predict_week(args.season, args.week)
     except ValueError as e:
         raise SystemExit(f"Error: {e}")
+
+    injuries = _load_injuries()
+    if injuries[(injuries["season"] == args.season) & (injuries["week"] == args.week)].empty:
+        print(
+            f"\nWARNING: no cached injury report for season {args.season}, week {args.week}. "
+            "QB injuries may be missed. Refresh the data with src/fetch_data.py."
+        )
 
     ok = predictions[predictions["warning"].isnull()]
     skipped = predictions[predictions["warning"].notnull()]

@@ -10,10 +10,16 @@ TEAM_STATS_CACHE_PATH = DATA_DIR / "team_stats_weekly.parquet"
 SCHEDULES_CACHE_PATH = DATA_DIR / "schedules.parquet"
 FEATURES_CACHE_PATH = DATA_DIR / "features.parquet"
 MATCHUP_FEATURES_CACHE_PATH = DATA_DIR / "matchup_features.parquet"
+PLAYER_STATS_CACHE_PATH = DATA_DIR / "player_stats_weekly.parquet"
+INJURIES_CACHE_PATH = DATA_DIR / "injuries.parquet"
+ROSTERS_CACHE_PATH = DATA_DIR / "rosters_weekly.parquet"
 
 # Trailing window blends up to this many games total (current season +
 # tail of previous season).
 MAX_SLOTS = 8
+
+# Games used to decide who a team's expected starting QB is.
+QB_LOOKBACK_GAMES = 4
 
 # How much weight a team's current-season games get in the trailing
 # average, keyed by current_games_played (games played so far this
@@ -58,6 +64,32 @@ def _load_schedules() -> pd.DataFrame:
     schedules["home_team"] = schedules["home_team"].replace(TEAM_CODE_MAP)
     schedules["away_team"] = schedules["away_team"].replace(TEAM_CODE_MAP)
     return schedules
+
+
+def _load_player_stats() -> pd.DataFrame:
+    if not PLAYER_STATS_CACHE_PATH.exists():
+        raise FileNotFoundError(
+            f"{PLAYER_STATS_CACHE_PATH} not found — run src/fetch_data.py first."
+        )
+    return pd.read_parquet(PLAYER_STATS_CACHE_PATH)
+
+
+def _load_injuries() -> pd.DataFrame:
+    if not INJURIES_CACHE_PATH.exists():
+        raise FileNotFoundError(f"{INJURIES_CACHE_PATH} not found — run src/fetch_data.py first.")
+    injuries = pd.read_parquet(INJURIES_CACHE_PATH)
+    injuries["team"] = injuries["team"].replace(TEAM_CODE_MAP)
+    injuries["season"] = injuries["season"].astype(int)
+    injuries["week"] = injuries["week"].astype(int)
+    return injuries
+
+
+def _load_rosters() -> pd.DataFrame:
+    if not ROSTERS_CACHE_PATH.exists():
+        raise FileNotFoundError(f"{ROSTERS_CACHE_PATH} not found — run src/fetch_data.py first.")
+    rosters = pd.read_parquet(ROSTERS_CACHE_PATH).dropna(subset=["gsis_id"])
+    rosters["team"] = rosters["team"].replace(TEAM_CODE_MAP)
+    return rosters
 
 
 def _schedule_to_team_game(schedules: pd.DataFrame) -> pd.DataFrame:
@@ -216,6 +248,42 @@ def build_features() -> pd.DataFrame:
     return features
 
 
+def build_qb_status(team_weeks: pd.DataFrame) -> pd.DataFrame:
+    """Availability of each team's expected starting QB, one row per team_weeks row.
+
+    The expected starter is the QB with the most attempts over the team's
+    previous QB_LOOKBACK_GAMES games. The game's own attempts are never used:
+    a QB who is out has none, so his backup would look like the starter.
+    """
+    stats = _load_player_stats()
+    qbs = stats[(stats["position"] == "QB") & (stats["attempts"] > 0)]
+    qbs_by_team = dict(list(qbs.groupby("team")))
+
+    key = ["season", "week", "team", "gsis_id"]
+    injuries = _load_injuries().dropna(subset=["gsis_id"])
+    report = injuries.drop_duplicates(key, keep="last").set_index(key)["report_status"].to_dict()
+    rosters = _load_rosters()
+    roster = rosters.drop_duplicates(key, keep="last").set_index(key)["status"].to_dict()
+    roster_weeks = sorted(set(zip(rosters["season"], rosters["week"])))
+
+    rows = []
+    for season, week, team in team_weeks[["season", "week", "team"]].itertuples(index=False, name=None):
+        out = questionable = 0
+        past = qbs_by_team[team]
+        past = past[(past["season"] < season) | ((past["season"] == season) & (past["week"] < week))]
+        if not past.empty:
+            recent = past[["season", "week"]].drop_duplicates().sort_values(["season", "week"]).tail(QB_LOOKBACK_GAMES)
+            starter = past.merge(recent, on=["season", "week"]).groupby("player_id")["attempts"].sum().idxmax()
+            status = report.get((season, week, team, starter))
+            # An upcoming week's roster may not be published yet, so use the latest one this season.
+            roster_week = max((w for s, w in roster_weeks if s == season and w <= week), default=week)
+            on_reserve = roster.get((season, roster_week, team, starter)) == "RES"
+            out = int(status == "Out" or on_reserve)
+            questionable = int(not out and status in ("Questionable", "Doubtful"))
+        rows.append((season, week, team, out, questionable))
+    return pd.DataFrame(rows, columns=["season", "week", "team", "qb_out", "qb_questionable"])
+
+
 def build_matchup_features(team_features: pd.DataFrame | None = None, cache: bool = True) -> pd.DataFrame:
     """Build a one-row-per-game matchup table from the per-team feature table.
 
@@ -258,6 +326,15 @@ def build_matchup_features(team_features: pd.DataFrame | None = None, cache: boo
         columns={"season_home": "season", "week_home": "week", "team_home": "home_team", "team_away": "away_team"}
     )
 
+    qb_status = build_qb_status(team_features)
+    for side in ("home", "away"):
+        side_status = qb_status.rename(
+            columns={"team": f"{side}_team", "qb_out": f"{side}_qb_out", "qb_questionable": f"{side}_qb_questionable"}
+        )
+        matchup = matchup.merge(side_status, on=["season", "week", f"{side}_team"], how="left", validate="one_to_one")
+    matchup["qb_out_diff"] = matchup["home_qb_out"] - matchup["away_qb_out"]
+    matchup["qb_questionable_diff"] = matchup["home_qb_questionable"] - matchup["away_qb_questionable"]
+
     matchup_cols = [
         "game_id",
         "season",
@@ -268,6 +345,12 @@ def build_matchup_features(team_features: pd.DataFrame | None = None, cache: boo
         "def_epa_diff",
         "pace_diff",
         "rest_diff",
+        "home_qb_out",
+        "home_qb_questionable",
+        "away_qb_out",
+        "away_qb_questionable",
+        "qb_out_diff",
+        "qb_questionable_diff",
         "home_team_won",
     ]
     matchup_features = matchup[matchup_cols].sort_values(["season", "week", "home_team"]).reset_index(drop=True)

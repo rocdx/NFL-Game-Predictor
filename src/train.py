@@ -22,7 +22,14 @@ TARGET_COL = "won"
 
 MATCHUP_FEATURES_PATH = DATA_DIR / "matchup_features.parquet"
 MATCHUP_MODEL_PATH = DATA_DIR / "matchup_model.pkl"
-MATCHUP_FEATURE_COLS = ["off_epa_diff", "def_epa_diff", "pace_diff", "rest_diff"]
+MATCHUP_FEATURE_COLS = [
+    "off_epa_diff",
+    "def_epa_diff",
+    "pace_diff",
+    "rest_diff",
+    "qb_out_diff",
+    "qb_questionable_diff",
+]
 MATCHUP_TARGET_COL = "home_team_won"
 
 
