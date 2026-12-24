@@ -14,9 +14,14 @@ PLAYER_STATS_CACHE_PATH = DATA_DIR / "player_stats_weekly.parquet"
 INJURIES_CACHE_PATH = DATA_DIR / "injuries.parquet"
 ROSTERS_CACHE_PATH = DATA_DIR / "rosters_weekly.parquet"
 
-# Trailing window blends up to this many games total (current season +
-# tail of previous season).
-MAX_SLOTS = 8
+# The trailing window holds at least this many games: every game so far
+# this season, topped up from the tail of the previous season. Past this
+# many current-season games it keeps growing rather than dropping old ones.
+MIN_SLOTS = 8
+
+# A current-season game this many games older than the latest one counts
+# half as much. Best recency setting on 2019-2024 walk-forward log-loss.
+RECENCY_HALF_LIFE_GAMES = 12
 
 # Games used to decide who a team's expected starting QB is.
 QB_LOOKBACK_GAMES = 4
@@ -118,11 +123,12 @@ def _weighted_trailing_features(df: pd.DataFrame) -> pd.DataFrame:
     """Compute weighted trailing offensive/defensive EPA and pace.
 
     For each team-game (rows must already be sorted by team, season,
-    week), blends up to MAX_SLOTS games: the team's games so far this
-    season (most recent first), weighted at `current_weight` looked up
-    from CURRENT_SEASON_WEIGHT_BY_GAMES_PLAYED, plus, filling any
-    remaining slots, the most recent games from the end of the
-    previous season, weighted at `1 - current_weight`. Excludes the
+    week), blends all of the team's games so far this season, weighted
+    at `current_weight` looked up from
+    CURRENT_SEASON_WEIGHT_BY_GAMES_PLAYED, plus, if that is fewer than
+    MIN_SLOTS games, the most recent games from the end of the previous
+    season, weighted at `1 - current_weight`. Within the current season,
+    recent games count more (RECENCY_HALF_LIFE_GAMES). Excludes the
     current game itself, so there's no data leakage. Postseason games
     are never used to fill a slot (current or prior season) — only
     REG games feed the trailing window — though a postseason game can
@@ -146,14 +152,19 @@ def _weighted_trailing_features(df: pd.DataFrame) -> pd.DataFrame:
         ]
         prior_weight = 1 - current_weight
 
-        n_current = min(current_games_played, MAX_SLOTS)
-        n_prior = MAX_SLOTS - n_current
-        current_slots = current_season_games[-n_current:] if n_current else []
+        n_prior = max(0, MIN_SLOTS - current_games_played)
         prior_slots = prior_season_games[-n_prior:] if n_prior else []
 
-        weighted_games = [(current_weight, g) for g in current_slots] + [
-            (prior_weight, g) for g in prior_slots
+        # Rescaled to average 1, so recency only shifts weight between
+        # current-season games and leaves the current/prior split alone.
+        recency = [
+            0.5 ** (games_ago / RECENCY_HALF_LIFE_GAMES) for games_ago in reversed(range(current_games_played))
         ]
+        recency_mean = sum(recency) / len(recency) if recency else 1.0
+
+        weighted_games = [
+            (current_weight * rec / recency_mean, g) for rec, g in zip(recency, current_season_games)
+        ] + [(prior_weight, g) for g in prior_slots]
         weight_total = sum(w for w, _ in weighted_games)
 
         if weight_total == 0:
@@ -222,7 +233,7 @@ def build_features() -> pd.DataFrame:
 
     # KNOWN LIMITATION (v1): a team's early games — in its first tracked
     # season, or early in a season with no previous-season tail to draw
-    # on — are blended from fewer than MAX_SLOTS games. Not addressed
+    # on — are blended from fewer than MIN_SLOTS games. Not addressed
     # for v1.
 
     feature_cols = [
