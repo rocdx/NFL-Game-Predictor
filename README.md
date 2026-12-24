@@ -6,12 +6,12 @@ The model outputs calibrated probabilities (for example, "KC 63%") rather than j
 
 ## Results
 
-Evaluated on a held-out season with a time-based split (trained on earlier seasons, tested on the most recent one).
+Trained on the 2017-2025 seasons and tested on 2026 through Week 15 (224 games), which the model never saw in training.
 
 | Metric | Model | Baseline (always 50/50) |
 |---|---|---|
-| Accuracy | 62.6% | 50% |
-| Log loss | 0.639 | 0.693 |
+| Accuracy | 62.9% | 50% |
+| Log loss | 0.644 | 0.693 |
 
 ![Calibration curve](data/matchup_calibration_curve.png)
 
@@ -19,26 +19,29 @@ The calibration curve checks whether the probabilities mean what they say, so ga
 
 ## How it works
 
-**Data.** 10 seasons of weekly team stats and schedules from [nflverse](https://github.com/nflverse) via `nflreadpy`.
+**Data.** 10 seasons of weekly team stats, schedules, QB stats, injury reports and rosters from [nflverse](https://github.com/nflverse) via `nflreadpy`.
 
-**Features.** Each game is one row, built from the difference between the two teams:
+**Features.** Each game is one row, built by comparing the two teams:
 
 - `off_epa_diff` and `def_epa_diff`, offensive and defensive EPA (expected points added) matchups
 - `pace_diff`, plays per game as a pace proxy
 - `rest_diff`, days of rest
+- `qb_out_diff` and `qb_questionable_diff`, whether each team's expected starting QB is out or questionable
 
 No team names or IDs are used. The model reasons only from how teams have been playing.
 
 **No data leakage.** Every feature for a game is built only from games played strictly before it. Train and test sets are split by season, never shuffled randomly.
 
-**Early-season weighting.** Rolling features use an 8-game trailing window. Early in a season there isn't enough current data, so the window blends in last season's games and shifts weight to the current season as games are played (10% current after 1 game, 50% after 4, 100% after 9). Postseason games are excluded.
+**QB availability.** A team's expected starter is the QB with the most pass attempts over its previous 4 games. He counts as out if the injury report says so or he is on injured reserve. The model doesn't yet account for how good the QB is, or for a starter returning after a long absence.
+
+**Growing window.** Team averages use every regular-season game played so far this season, with recent games counting more (a game 12 games older than the latest counts half as much). Early on there isn't enough current data, so last season's final games fill the window up to 8 games. Each current-season game's weight rises as the season goes on, and by the ninth game last season no longer counts. Postseason games are excluded.
 
 ## Project structure
 
 ```
 src/
-  fetch_data.py   pull and cache team stats and schedules
-  features.py     leakage-safe rolling features and matchup diffs
+  fetch_data.py   pull and cache stats, schedules, injuries and rosters
+  features.py     leakage-safe rolling features, QB status and matchup diffs
   train.py        logistic regression with a time-based split
   evaluate.py     accuracy, log loss, and calibration curve
   predict.py      win probabilities for a given week
@@ -54,12 +57,19 @@ python fetch_data.py
 python features.py
 python train.py
 python evaluate.py
-python predict.py --season 2026 --week 1
+python predict.py --season 2026 --week 16
+```
+
+Downloaded data is cached. Before predicting a new week, delete the cached files so stats and injury reports are current. From the project root:
+
+```bash
+rm data/{schedules,team_stats_weekly,player_stats_weekly,injuries,rosters_weekly}.parquet
+python src/fetch_data.py
 ```
 
 ## Next steps
 
-- Injury and QB status features
+- Credit for a starting QB returning from injury
 - Roster continuity, so last season's data counts more for teams that kept their key players
 - Opponent-adjusted EPA
 - A full-season backtest against closing sportsbook lines
